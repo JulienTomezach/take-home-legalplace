@@ -8,6 +8,9 @@ automation, more manual work) come next, and operational issues come after.
 Figures come from running the job once on the seed (company `900997767`, 1,200 transactions,
 35,017 invoices). It reported **508 matches in 5 min 49 s**.
 
+The rework replaces this file, so it is no longer in the tree: read it in the first commit
+(`git show $(git rev-list --max-parents=0 HEAD):src/matcher.ts`).
+
 ---
 
 ## 1. It matches records that can never be a valid pair
