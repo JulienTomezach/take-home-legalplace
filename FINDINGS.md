@@ -174,3 +174,72 @@ name or value containing `'` breaks the query.
 
 **Fix.** Constraints by migration, and tests on the matching rules themselves: one case per
 point above.
+
+---
+
+## The rework, in short
+
+SQL finds the candidates (hard rules), a pure function `decide()` picks one or none (soft rules),
+and the whole run is written in one database transaction.
+
+| Point | What the rework does                                                                                                                                                                                                                                                                                                                             | Where it's tested                    |
+| ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------ |
+| 1     | Eligibility in SQL: outgoing, booked, not deleted, invoice not cancelled and not already matched. Unique index on `matched_invoice_id`. A bank line imported twice is flagged (`duplicate_of`) and never matched.                                                                                                                                | scenarios 5, 9, 10, 12               |
+| 2     | Supplier names compared as whole words. When the label names a supplier, other suppliers' invoices are dropped. Several candidates left: an exact, non-empty reference picks one, otherwise nothing is matched and every candidate goes to `match_candidate`.                                                                                    | scenarios 2, 4, 13; `decide.test.ts` |
+| 3     | Only unmatched transactions are processed; every write re-checks `matched_invoice_id is null`.                                                                                                                                                                                                                                                   | second run, manual match kept        |
+| 4     | Migration to `numeric(12,2)` through text; exact comparison in SQL.                                                                                                                                                                                                                                                                              | scenario 3                           |
+| 5     | The window is computed in SQL on calendar dates, no timezone involved.                                                                                                                                                                                                                                                                           | scenario 7                           |
+| 6     | Unknown or duplicated SIREN is an error; any failure rolls back the run and exits with code 1. The summary counts every outcome.                                                                                                                                                                                                                 | unknown SIREN                        |
+| 7     | `match_source` (auto / manual) and `matched_at` on each match.                                                                                                                                                                                                                                                                                   |                                      |
+| 8     | One query for all candidates, backed by an index on `(company_id, tax_free_total + vat_amount)`: right after a reset that query went from 17.7 s to 0.16 s. A per-company advisory lock refuses an overlapping run, and the chosen invoices are re-read `FOR SHARE` before writing, so a concurrent deletion or cancellation rolls the run back. | lock held elsewhere                  |
+| 9     | Parameterised queries everywhere.                                                                                                                                                                                                                                                                                                                |                                      |
+| 10    | A foreign key and the unique index on `matched_invoice_id`; unit tests on the rules, integration tests on a real Postgres.                                                                                                                                                                                                                       | `npm test`                           |
+
+**On the seed:** 348 matches, 155 transactions left for review, in under a second (was 508 matches,
+at least 77 of them wrong, in 5 min 49 s). The seed's 13 hand-made scenarios each have an
+integration test. One of them is a trap I first misread: `CB PAPETERIE CENTRALE` sits on an
+account that doesn't exist, so it is correctly left alone (point 10).
+
+**One rule goes beyond the brief.** The brief matches on amount and date only. On the seed, 27
+transactions had exactly one such candidate, from another supplier than the one the label names
+(`VIR TRANSGOURMET` paired with an Accor Hotels invoice). The rework refuses those: a coincidence
+of amount and date is not a payment. When the label names no known supplier
+(`PRLV SEPA ASSURANCE`), amount and date still decide alone.
+
+## What I left out, what product needs to decide, what comes next
+
+**Left out on purpose**
+
+- **One payment for several invoices, or several payments for one invoice.** The schema allows
+  one invoice per transaction, and the data shows no real case: of the transactions with no candidate,
+  92% "find" two invoices summing to their amount, which is coincidence, not signal. It needs a
+  strong signal first (a reference listing the invoices, a known instalment plan).
+- **Amount tolerance.** 15 references name the right supplier with an amount off by 0.01 € or
+  1.00 €. They stay unmatched.
+- **Constraints the seed itself breaks:** unique `(account_id, remote_id)`, a foreign key on
+  `transaction.account_id`, `due_date` as a real `date` (1,051 are empty). Each needs a data
+  cleanup first; until then the job copes (dedupe, orphan lines ignored, empty dates skipped).
+- **Pending bank lines** are skipped until the bank books them.
+- **Prefix matching of names.** It would match `OVHcloud` invoices to `OVH SAS` labels, but it
+  would also bring back `SFR` inside `SFRI`. Those few stay a missed match, not a wrong one.
+- **Not covered by a test:** an invoice changed during a run. The code guards it (`FOR SHARE`,
+  rollback), but the race is hard to reproduce reliably.
+
+**For product to decide**
+
+- Keep the supplier rule above? It trades a few missed matches for no coincidental ones.
+- Should an invoice with no supplier name be matched on amount and date alone? It is today.
+- How do the ambiguous cases reach a person (155 on the seed), and who resolves them?
+- Is a small amount tolerance acceptable, and for which suppliers?
+
+**What comes next**
+
+- A review screen on `match_candidate`: the person picks, the choice is saved as `manual`.
+- Let users teach the matcher: confirm once that `OVH SAS` in the bank means `OVHcloud`, or that a
+  monthly debit pays a given contract, and reuse it automatically. A small company adds only a few
+  new suppliers a month, so a handful of answers would settle most of the recurring cases.
+- Record which rule made each match (single candidate, reference) and a run id, so a bad run can
+  be found and undone.
+- Fix ingestion: refuse duplicate bank lines and unknown accounts at import, then add the
+  constraints listed above.
+- Alert on failed runs, and on a sudden rise in ambiguous or unmatched transactions.
